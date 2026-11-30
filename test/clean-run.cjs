@@ -94,6 +94,66 @@ for (const credited of [true, false]) {
   });
 }
 
+test("stale quests are skipped when Discord has no quest to deliver", async () => {
+  const events = [];
+  const calls = [];
+  const quest = {
+    id: "12345",
+    config: { expiresAt: "2999-01-01", messages: { questName: "Fixture quest" }, taskConfig: { tasks: { WATCH_VIDEO: { target: 1 } } } },
+    userStatus: {}
+  };
+  const sandbox = {
+    Date,
+    setTimeout,
+    window: { Vencord: { Webpack: { Common: {
+      QuestsStore: { quests: new Map([[quest.id, quest]]), getQuest: () => quest },
+      FluxDispatcher: { dispatch() {}, subscribe() {}, unsubscribe() {} },
+      RestAPI: {
+        get({ url }) { calls.push(url); return { status: 200, body: { creative: { creative_type: 4 } } }; },
+        async post({ url }) { calls.push(url); return { status: 200, body: {} }; }
+      }
+    } } } },
+    console: { log(value) {
+      const event = JSON.parse(value.slice(14));
+      events.push(event);
+      if (event.view?.quests) sandbox.window.__orbDeskEngine.stop();
+    } }
+  };
+  await vm.runInNewContext(engine, sandbox);
+  assert(calls.includes("/quests/decision?placement=1"));
+  assert(!calls.some(url => String(url).includes("/enroll")));
+  assert(events.some(event => event.view?.phase === "running"));
+});
+
+test("REST rejection is reported as a readable Discord error", async () => {
+  const events = [];
+  const quest = {
+    id: "12345",
+    config: { expiresAt: "2999-01-01", messages: { questName: "Fixture quest" }, taskConfig: { tasks: { WATCH_VIDEO: { target: 1 } } } },
+    userStatus: {}
+  };
+  const sandbox = {
+    Date,
+    setTimeout,
+    window: { Vencord: { Webpack: { Common: {
+      QuestsStore: { quests: new Map([[quest.id, quest]]), getQuest: () => quest },
+      FluxDispatcher: { dispatch() {}, subscribe() {}, unsubscribe() {} },
+      RestAPI: { async post() {
+        throw { status: 404, body: { message: "Unknown quest", code: 260008 } };
+      } }
+    } } } },
+    console: { log(value) {
+      const event = JSON.parse(value.slice(14));
+      events.push(event);
+      if (event.level === "warn") sandbox.window.__orbDeskEngine.stop();
+    } }
+  };
+  await vm.runInNewContext(engine, sandbox);
+  const warnings = events.filter(event => event.level === "warn").map(event => event.message);
+  assert(warnings.some(message => message.includes("Unknown quest")));
+  assert(!warnings.some(message => message.includes("[object Object]")));
+});
+
 for (const loginDelay of [0, 5000]) {
   test(`startup waits for delayed modules and login (${loginDelay}ms)`, async () => {
     let clock = 0;
@@ -186,3 +246,37 @@ for (const lookup of ["shape", "cache"]) {
     assert(!events.some(event => event.view?.phase === "error"));
   });
 }
+
+test("quest modules are found across multiple webpack runtimes", async () => {
+  const events = [];
+  const dispatcher = { dispatch() {}, subscribe() {}, unsubscribe() {} };
+  const questStore = { quests: new Map(), getQuest() {}, _dispatcher: dispatcher };
+  const api = {
+    get({ url }) {
+      assert.equal(url, "/users/@me");
+      return { status: 200, body: { id: "123" } };
+    },
+    post() {}, put() {}, patch() {}, del() {}
+  };
+  const runtimes = [
+    { m: {}, c: { 1: { exports: { A: questStore } }, 2: { exports: { h: dispatcher, Bo: api } } } },
+    { m: {}, c: { 3: { exports: { default: { getQuest() {}, quests() {}, dispatch() {}, subscribe() {}, unsubscribe() {}, get() {}, post() {} } } } } }
+  ];
+  const chunk = [];
+  chunk.push = entry => { entry[2](runtimes[0]); entry[2](runtimes[1]); };
+  chunk.pop = () => {};
+  const sandbox = {
+    window: {},
+    webpackChunkdiscord_app: chunk,
+    setTimeout,
+    console: { log(value) {
+      const event = JSON.parse(value.slice(14));
+      events.push(event);
+      if (event.view?.quests) sandbox.window.__orbDeskEngine.stop();
+    } }
+  };
+  await vm.runInNewContext(engine, sandbox);
+  assert(events.some(event => event.view?.phase === "running"));
+  assert(!events.some(event => event.view?.phase === "error"));
+  assert(!events.some(event => event.level === "warn"));
+});

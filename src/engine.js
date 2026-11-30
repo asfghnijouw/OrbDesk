@@ -24,24 +24,51 @@
 
   try {
     let identifiedApi;
+    let forcedLoad = false;
     async function locateModules() {
       const webpack = window.Vencord?.Webpack;
       const common = webpack?.Common || {};
-      let loader;
+      // Discord runs several webpack runtimes on one page. The chunk push callback
+      // fires once per runtime, so keeping only the last require misses modules
+      // that live in another runtime (notably the quest store).
+      const runtimes = [];
       if (typeof webpackChunkdiscord_app !== "undefined") {
-        webpackChunkdiscord_app.push([[Symbol()], {}, require => { loader = require; }]);
+        webpackChunkdiscord_app.push([[Symbol()], {}, require => { runtimes.push(require); }]);
         webpackChunkdiscord_app.pop();
       }
-      const exports = [];
-      for (const module of Object.values(webpack?.cache || loader?.c || {})) {
-        try {
-          const value = module.exports;
-          exports.push(value);
-          for (const key of Object.keys(value || {})) {
-            try { exports.push(value[key]); } catch { /* Skip unavailable lazy exports. */ }
+      const collect = () => {
+        const values = [];
+        const addCache = cache => {
+          if (!cache) return;
+          const modules = cache instanceof Map ? cache.values() : Object.values(cache);
+          for (const module of modules) {
+            try {
+              const value = module?.exports;
+              values.push(value);
+              for (const key of Object.keys(value || {})) {
+                try { values.push(value[key]); } catch { /* Skip unavailable lazy exports. */ }
+              }
+            } catch { /* Skip unavailable modules. */ }
           }
-        } catch { /* Skip unavailable modules. */ }
-      }
+        };
+        addCache(webpack?.cache);
+        for (const runtime of runtimes) addCache(runtime?.c);
+        return values;
+      };
+      let exports = collect();
+      const isDispatcher = value => {
+        try {
+          return value && typeof value.dispatch === "function" &&
+            typeof value.subscribe === "function" && typeof value.unsubscribe === "function";
+        } catch { return false; }
+      };
+      const isApi = value => {
+        try {
+          return value && typeof value.get === "function" && typeof value.post === "function" &&
+            typeof (value.put || value.patch) === "function" &&
+            typeof (value.del || value.delete) === "function";
+        } catch { return false; }
+      };
       function find(name, methods) {
         const matches = value => {
           try {
@@ -57,18 +84,52 @@
         } catch {}
         return exports.find(matches);
       }
-      const quests = find("QuestsStore", ["getQuest"]);
-      const dispatcher = find("FluxDispatcher", ["dispatch", "subscribe", "unsubscribe"]);
+      let quests = find("QuestsStore", ["getQuest"]);
+      let dispatcher = find("FluxDispatcher", ["dispatch", "subscribe", "unsubscribe"]);
+      // The quest store's own dispatcher is the real Flux instance; method-name
+      // searches can also hit localization proxies that expose the same names.
+      if (quests && isDispatcher(quests._dispatcher)) dispatcher = quests._dispatcher;
+      const hasApiCandidate = exports.some(isApi);
+      if (!quests || !dispatcher || (!identifiedApi && !hasApiCandidate)) {
+        // Some builds keep part of the app in unloaded lazy modules.
+        if (!forcedLoad) {
+          forcedLoad = true;
+          for (const runtime of runtimes) {
+            try {
+              for (const key of Object.keys(runtime?.m || {})) {
+                if (runtime.c?.[key]) continue;
+                try { runtime(key); } catch { /* Chunk is not available yet. */ }
+              }
+            } catch { /* Ignore runtimes without a module map. */ }
+          }
+          exports = collect();
+          const loadedQuests = find("QuestsStore", ["getQuest"]);
+          if (loadedQuests) quests = loadedQuests;
+          if (quests && isDispatcher(quests._dispatcher)) dispatcher = quests._dispatcher;
+          else if (!dispatcher) dispatcher = find("FluxDispatcher", ["dispatch", "subscribe", "unsubscribe"]);
+        }
+      }
       const games = find("RunningGameStore", ["getRunningGames", "getGameForPID"]);
       const streaming = find("ApplicationStreamingStore", ["getStreamerActiveStreamMetadata"]);
       const channels = find("ChannelStore", ["getSortedPrivateChannels"]);
       const guildChannels = find("GuildChannelStore", ["getAllGuilds"]);
       let api = common.RestAPI || identifiedApi;
-      if (!api && quests && dispatcher) {
+      if (!api) {
+        const candidates = [];
+        const seen = new Set();
         for (const candidate of exports) {
           try {
-            if (typeof candidate?.get !== "function" || typeof candidate?.post !== "function") continue;
-            const response = await candidate.get({ url: "/users/@me" });
+            if (!isApi(candidate) || seen.has(candidate)) continue;
+            seen.add(candidate);
+            candidates.push(candidate);
+          } catch { /* Ignore unusable candidates. */ }
+        }
+        for (const candidate of candidates) {
+          try {
+            const response = await Promise.race([
+              candidate.get({ url: "/users/@me" }),
+              new Promise((resolve, reject) => setTimeout(() => reject(new Error("API timeout")), 5000))
+            ]);
             if (response?.status === 200 && typeof response.body?.id === "string") { api = candidate; break; }
           } catch { /* Try the next HTTP client. */ }
         }
@@ -107,9 +168,18 @@
     async function request(method, url, body) {
       if (!active) throw new Error("Остановлено");
       if (!/^\/quests\/\d+\/(enroll|heartbeat|video-progress|claim-reward)$/.test(url)) throw new Error("Недопустимый путь запроса.");
-      const response = await api[method]({ url, body });
+      let response;
+      try {
+        response = await api[method]({ url, body });
+      } catch (error) {
+        // Current Discord REST client rejects non-2xx responses with the same
+        // {status, body} shape that successful calls resolve to.
+        if (!error || typeof error !== "object" || typeof error.status !== "number" || !error.body) throw error;
+        response = error;
+      }
       if (!response || response.status < 200 || response.status >= 300 || typeof response.body !== "object") {
-        throw new Error(`Discord ответил HTTP ${response?.status || "?"}`);
+        const detail = response?.body?.message || response?.body?.code;
+        throw new Error(`Discord ответил HTTP ${response?.status || "?"}${detail ? `: ${detail}` : ""}`);
       }
       return response.body;
     }
@@ -208,16 +278,43 @@
 
     const completed = new Set();
     const retry = new Map();
+    const unavailable = window.__orbDeskUnavailable || (window.__orbDeskUnavailable = new Set());
+    let noNewQuests = false;
+    async function checkNewQuests() {
+      if (typeof api.get !== "function") return;
+      try {
+        const response = await api.get({ url: "/quests/decision?placement=1" });
+        if (response?.status !== 200 || !response.body) return;
+        const body = response.body;
+        const creative = body.creative;
+        noNewQuests = !body.quest?.id && !(creative?.creative_type === 1 && creative.creative_content?.id);
+      } catch { /* Keep the previous assumption if the decision service is unavailable. */ }
+    }
+    const errorText = error => {
+      const message = error?.message;
+      if (typeof message === "string") return message;
+      if (message && typeof message === "object") return String(message.message || message.code || JSON.stringify(message));
+      return String(error);
+    };
     status.phase = "running";
     emit({ view: { phase: "running", done: 0, error: null, detail: null } });
     log("Подключено. Ищу доступные квесты.", "success");
+    let noQuestsLogged = false;
     while (active) {
-      const list = [...quests.quests.values()].filter(quest => new Date(quest.config.expiresAt).getTime() > Date.now());
+      await checkNewQuests();
+      const list = [...quests.quests.values()].filter(quest => !unavailable.has(quest.id) && new Date(quest.config.expiresAt).getTime() > Date.now());
       const supported = list.filter(taskOf);
+      if (!supported.length && !noQuestsLogged) {
+        noQuestsLogged = true;
+        log("Доступных квестов нет. Discord не выдаёт новые задания.", "info");
+      } else if (supported.length) {
+        noQuestsLogged = false;
+      }
       emit({ view: { total: supported.length, done: claimed, quests: supported.slice(0, 100).map(quest => ({ id: quest.id, name: nameOf(quest), type: taskOf(quest).type, state: quest.userStatus?.claimedAt || completed.has(quest.id) ? "Получено" : quest.userStatus?.completedAt ? "Готово" : "Ожидает" })) } });
       for (let quest of supported) {
         if (!active) break;
         if (quest.userStatus?.claimedAt || completed.has(quest.id) || (retry.get(quest.id) || 0) > Date.now()) continue;
+        if (!quest.userStatus?.enrolledAt && noNewQuests) continue;
         try {
           if (!quest.userStatus?.enrolledAt) {
             log(`Принимаю ${nameOf(quest)}`);
@@ -238,8 +335,19 @@
           log(`Награда получена — ${nameOf(quest)}`, "success");
           emit({ view: { done: claimed, progress: 100 } });
         } catch (error) {
-          if (active) log(`${nameOf(quest)} — ${String(error.message || error).slice(0, 300)}`, "warn");
-          retry.set(quest.id, Date.now() + 300000);
+          if (active) {
+            const text = errorText(error);
+            if (text.includes("260008")) {
+              if (!unavailable.has(quest.id)) {
+                unavailable.add(quest.id);
+                log(`${nameOf(quest)} — квест недоступен в Discord`, "warn");
+              }
+              retry.set(quest.id, Date.now() + 3600000);
+            } else {
+              log(`${nameOf(quest)} — ${text.slice(0, 300)}`, "warn");
+              retry.set(quest.id, Date.now() + 300000);
+            }
+          }
         }
       }
       if (active) emit({ view: { current: null, progress: 0 } });
