@@ -12,28 +12,97 @@ function render(view) {
   const connecting = view.phase === "connecting";
   const busy = connecting || view.phase === "running";
   if (view.startedAt && view.startedAt !== sessionStart) { sessionStart = view.startedAt; sessionEnded = null; }
-  if (!busy && sessionStart && !sessionEnded) sessionEnded = Date.now();
-  element("state").textContent = t(labels[view.phase] || view.phase);
-  element("connection-dot").classList.toggle("live", view.phase === "running");
-  element("start").disabled = busy;
-  element("stop").disabled = !busy;
-  element("skip").disabled = view.phase !== "running" || !view.current;
+  if (view.endedAt) sessionEnded = view.endedAt;
+  if (!view.startedAt && view.phase === "idle") { sessionStart = null; sessionEnded = null; }
   const failed = view.phase === "error";
+  const activeTasks = Array.isArray(view.activeTasks) ? view.activeTasks : [];
+  const multi = activeTasks.length > 1;
+
+  element("connection-dot").className = failed ? "error" : busy ? "connecting" : view.phase === "idle" ? "" : "ready";
+  element("state").textContent = t(labels[view.phase] || view.phase);
+  element("start").disabled = busy;
+  element("stop").disabled = !busy && view.phase !== "error";
+  element("skip").disabled = view.phase !== "running" || (!view.current && activeTasks.length === 0);
+  const elapsed = sessionStart ? (sessionEnded || Date.now()) - sessionStart : 0;
   const hero = element("current").closest(".hero");
   hero.classList.toggle("error", failed);
   hero.classList.toggle("connecting", connecting);
-  element("hero-label").textContent = t(connecting ? "Подключение к Discord" : "Текущий квест");
-  element("current").textContent = t(failed ? "Не удалось запустить" : connecting ? "Ожидаю Discord" : view.current || (busy ? "Ищу доступные квесты" : "Готов к запуску"));
-  element("hint").textContent = t(failed ? view.error || "Причина ошибки указана в журнале." : connecting ? view.detail || "Дождись полной загрузки клиента и входа в аккаунт." : view.current ? `${view.seconds || 0} из ${view.target || 0} секунд подтверждённого прогресса` : busy ? "Новые задания проверяются каждые 20 секунд." : "Нажми «Начать». При необходимости Discord перезапустится для подключения.");
-  if (failed) element("hint").setAttribute("role", "alert");
-  else element("hint").removeAttribute("role");
-  const progress = Math.max(0, Math.min(100, Number(view.progress) || 0));
+  hero.classList.toggle("active", view.phase === "running");
+
+  const primary = activeTasks[0] || null;
+  const showView = Object.assign({}, view);
+  if (failed) {
+    element("current").textContent = t("Не удалось запустить");
+    element("detail").textContent = t("Подключение остановлено");
+    element("hint").textContent = t(view.error || "Смотри журнал для подробностей.");
+  } else if (connecting) {
+    element("current").textContent = t("Ожидаю Discord");
+    element("detail").textContent = t("Проверяю подключение");
+    element("hint").textContent = t(view.detail || "Discord запускается. Если требуется вход, сделай это в окне Discord.");
+  } else if (multi) {
+    element("current").textContent = t("Активные задания");
+    element("detail").textContent = `${activeTasks.length} ${t("активно")}`;
+    showView.progress = Math.round(activeTasks.reduce((s, x) => s + (x.progress || 0), 0) / activeTasks.length);
+    const names = activeTasks.map(x => x.name).slice(0, 3).join(", ");
+    element("hint").textContent = names + (activeTasks.length > 3 ? "…" : "");
+  } else if (primary) {
+    element("current").textContent = t(primary.name || view.current || "Готов к запуску");
+    element("detail").textContent = t(primary.detail || "Выполняется автоматически");
+    element("hint").textContent = t("OrbDesk сам завершит этот квест и перейдёт к следующему.");
+    showView.progress = primary.progress;
+  } else if (view.current) {
+    element("current").textContent = t(view.current);
+    element("detail").textContent = t("Выполняется автоматически");
+    element("hint").textContent = t("OrbDesk сам завершит этот квест и перейдёт к следующему.");
+  } else {
+    element("current").textContent = t("Готов к запуску");
+    element("detail").textContent = t("Текущий прогресс");
+    element("hint").textContent = t("Нажми «Начать». При необходимости Discord запустится автоматически и потребуется вход в аккаунт.");
+  }
+
+  const progress = failed ? 0 : Math.max(0, Math.min(100, Math.round(showView.progress || 0)));
+  element("percent").textContent = t(`${progress}%`);
+  element("bar").style.width = `${progress}%`;
+  element("bar").setAttribute("aria-valuenow", String(progress));
   element("progress").value = progress;
-  element("percent").textContent = t(connecting ? "···" : `${progress}%`);
-  element("ring-label").textContent = t(connecting ? "подключение" : "выполнено");
-  element("progress-ring").style.setProperty("--progress", `${progress}%`);
-  element("total").textContent = t(view.phase === "running" ? view.total ?? 0 : "—");
+  element("progress").setAttribute("aria-valuetext", `${progress}%`);
+  element("total").textContent = t(busy || view.phase === "error" ? view.total ?? 0 : "—");
   element("done").textContent = t(view.done || 0);
+
+  const tasksSection = element("active-tasks-section");
+  const tasksList = element("active-tasks");
+  if (tasksSection && tasksList) {
+    if (multi) {
+      tasksSection.style.display = "";
+      element("active-tasks-count").textContent = String(activeTasks.length);
+      tasksList.replaceChildren();
+      for (const task of activeTasks) {
+        const row = document.createElement("div");
+        row.className = "active-task-row";
+        const info = document.createElement("div");
+        info.className = "active-task-info";
+        const name = document.createElement("strong");
+        name.textContent = t(task.name);
+        const meta = document.createElement("span");
+        meta.className = "active-task-meta";
+        const pct = Math.max(0, Math.min(100, Math.round(task.progress || 0)));
+        meta.textContent = pct + "%" + (task.detail ? " · " + t(task.detail) : "");
+        info.append(name, meta);
+        const barWrap = document.createElement("div");
+        barWrap.className = "active-task-bar";
+        const bar = document.createElement("div");
+        bar.className = "active-task-bar-fill";
+        bar.style.width = pct + "%";
+        barWrap.append(bar);
+        row.append(info, barWrap);
+        tasksList.append(row);
+      }
+    } else {
+      tasksSection.style.display = "none";
+      tasksList.replaceChildren();
+    }
+  }
+
   if (view.quests) {
     const list = element("quests");
     list.replaceChildren();
@@ -41,8 +110,8 @@ function render(view) {
     for (const quest of view.quests) {
       const row = document.createElement("div"); row.className = "quest";
       const description = document.createElement("div");
-      const name = document.createElement("b"); name.textContent = t(quest.name);
-      const type = document.createElement("p"); type.textContent = t(quest.type);
+      const name = document.createElement("strong"); name.textContent = t(quest.name);
+      const type = document.createElement("span"); type.textContent = t(quest.type);
       description.append(name, type);
       const status = document.createElement("span"); status.textContent = t(quest.state);
       row.append(description, status); list.append(row);
@@ -54,14 +123,7 @@ function render(view) {
     }
   }
 }
-function logRow(item) {
-  const row = document.createElement("div");
-  row.className = `log-line ${["warn", "error", "success"].includes(item.level) ? item.level : "info"}`;
-  const time = document.createElement("time");
-  time.textContent = t(new Date(item.time).toLocaleTimeString(OrbI18n.language, { hour12: false }));
-  const message = document.createElement("span"); message.textContent = t(item.message);
-  row.append(time, message); return row;
-}
+
 function renderLogs() {
   const list = element("logs"); list.replaceChildren();
   for (const item of logs) if (filter === "all" || ["warn", "error"].includes(item.level)) list.append(logRow(item));

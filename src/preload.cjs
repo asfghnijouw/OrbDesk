@@ -4,7 +4,6 @@ contextBridge.exposeInMainWorld("desk", {
   snapshot: () => ipcRenderer.invoke("desk:snapshot"),
   start: () => ipcRenderer.invoke("desk:start"),
   stop: () => ipcRenderer.invoke("desk:stop"),
-  skip: () => ipcRenderer.invoke("desk:skip"),
   copy: text => ipcRenderer.invoke("desk:copy", text),
   minimize: () => ipcRenderer.invoke("desk:minimize"),
   close: () => ipcRenderer.invoke("desk:close"),
@@ -17,5 +16,13 @@ contextBridge.exposeInMainWorld("desk", {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on("desk:log", handler);
     return () => ipcRenderer.removeListener("desk:log", handler);
+  },
+  skip: async questId => {
+    const result = await ipcRenderer.invoke("desk:skip", questId);
+    return result;
+  },
+  setConcurrency: async n => {
+    const result = await ipcRenderer.invoke("desk:setConcurrency", n);
+    return result;
   }
 });

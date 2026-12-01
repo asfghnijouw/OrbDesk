@@ -126,3 +126,13 @@ dialog button { margin-top: 15px; }
 @keyframes pulse { 50% { opacity: .4; } }
 @media (max-width: 920px) { main { padding: 23px; } .hero { padding: 25px; gap: 22px; } .progress-ring { width: 129px; height: 129px; flex-basis: 129px; } .hero h2 { font-size: 23px; } .metrics > div { padding: 15px; } }
 @media (prefers-reduced-motion: reduce) { *, *::after { animation: none !important; transition: none !important; } }
+
+/* Active tasks (concurrent) */
+.active-tasks-section { margin-top: 14px; }
+.active-tasks-list { display: flex; flex-direction: column; gap: 10px; }
+.active-task-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid #ffffff10; border-radius: 10px; background: #ffffff03; }
+.active-task-info { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+.active-task-info strong { font-size: 12px; font-weight: 600; color: #e4e8f1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.active-task-meta { font-size: 11px; color: #8b95a8; white-space: nowrap; flex-shrink: 0; }
+.active-task-bar { height: 4px; border-radius: 999px; background: #ffffff0d; overflow: hidden; }
+.active-task-bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #8b5cf6, #a78bfa); transition: width .3s ease; }

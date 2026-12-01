@@ -1,8 +1,9 @@
 (async () => {
   window.__orbDeskEngine?.stop();
   let active = true;
-  let skipRequested = false;
-  let releaseCurrent = () => {};
+  let skipAllRequested = false;
+  const skipIds = new Set();
+  let releaseCurrent = () => {}; // compat
   let claimed = 0;
   const status = { phase: "initializing", error: null };
   const emit = event => console.log("ORBDESK_EVENT " + JSON.stringify(event));
@@ -11,15 +12,58 @@
     const end = Date.now() + milliseconds;
     while (active && Date.now() < end) await new Promise(resolve => setTimeout(resolve, Math.min(500, end - Date.now())));
   };
+
+  // Concurrent task tracking
+  const activeTasks = new Map(); // questId -> { id, name, type, progress, seconds, target }
+  const taskAbort = new Map();   // questId -> { skip: boolean }
+
+  function emitActiveView(extra = {}) {
+    const tasks = [...activeTasks.values()].map(t => ({ ...t }));
+    const first = tasks[0] || null;
+    emit({
+      view: {
+        activeTasks: tasks,
+        current: first ? first.name : null,
+        type: first ? first.type : null,
+        progress: first ? first.progress : 0,
+        seconds: first ? first.seconds : 0,
+        target: first ? first.target : 0,
+        ...extra,
+      }
+    });
+  }
+
+  function isTaskSkipped(questId) {
+    return !active || skipAllRequested || (taskAbort.get(questId)?.skip === true);
+  }
+
   window.__orbDeskEngine = {
-    status() { return { ...status }; },
+    status() { return { ...status, activeCount: activeTasks.size }; },
     stop() {
       active = false;
       status.phase = "idle";
+      for (const c of taskAbort.values()) c.skip = true;
       releaseCurrent();
-      emit({ view: { phase: "idle", current: null } });
+      emit({ view: { phase: "idle", current: null, activeTasks: [] } });
     },
-    skip() { skipRequested = true; }
+    skip(questId) {
+      if (questId && taskAbort.has(questId)) {
+        taskAbort.get(questId).skip = true;
+        return;
+      }
+      if (activeTasks.size <= 1) {
+        skipAllRequested = true;
+        for (const c of taskAbort.values()) c.skip = true;
+      } else {
+        const first = activeTasks.keys().next().value;
+        if (first && taskAbort.has(first)) taskAbort.get(first).skip = true;
+      }
+    },
+    // Expose concurrency config for runtime tuning
+    setConcurrency(n) {
+      const v = Math.max(1, Math.min(10, Number(n) || 1));
+      window.__orbDeskConcurrency = v;
+    }
   };
 
   try {
@@ -191,8 +235,23 @@
     };
     const nameOf = quest => quest.config.messages?.questName || quest.config.application?.name || "Квест";
 
+    // Resource slots to prevent conflicts between quests that need the same Discord resource.
+    // desktop: only one debug game can be active at a time
+    // stream: only one stream spoof at a time
+    const slots = { desktop: Promise.resolve(), stream: Promise.resolve() };
+
+    async function withSlot(name, fn) {
+      const prev = slots[name] || Promise.resolve();
+      let release;
+      slots[name] = new Promise(r => { release = r; });
+      await prev.catch(() => {});
+      try { return await fn(); }
+      finally { release(); }
+    }
+
     async function work(quest, task) {
       const { type, target } = task;
+      const questId = quest.id;
       if (!Number.isFinite(target) || target <= 0) throw new Error("У квеста отсутствует цель.");
       const applicationId = quest.config.application?.id;
       const name = nameOf(quest);
@@ -208,74 +267,94 @@
           try { cleanup(); } catch (error) { log(String(error.message || error), "warn"); }
         }
       };
-      releaseCurrent = release;
-      skipRequested = false;
+      taskAbort.set(questId, { skip: false });
+
       function report(value) {
         if (!active) return;
-        if (Number.isFinite(value) && value > progress) { progress = value; lastChange = Date.now(); }
-        emit({ view: { current: name, type, progress: Math.min(100, Math.round(progress / target * 100)), seconds: Math.floor(progress), target } });
+        if (Number.isFinite(value) && value > progress) {
+          progress = Math.min(value, target);
+          lastChange = Date.now();
+        }
+        const percent = Math.min(progress / target, 1);
+        const detail = progress >= target ? "Завершаю задание..." : percent >= 0.9 ? "Почти готово" : percent >= 0.5 ? "Задание выполняется" : percent >= 0.15 ? "Прогресс зафиксирован" : "Discord регистрирует задание";
+        activeTasks.set(questId, { id: questId, name, type, progress: Math.round(percent * 100), seconds: Math.max(0, Math.round(target - progress)), target, detail });
+        emitActiveView();
       }
-      let streamKey;
-      try {
-        if (/^PLAY_ON_DESKTOP/.test(type)) {
-          if (!games || typeof games.getDebugRunningGame !== "function") throw new Error("Обработчик игры недоступен в этой версии клиента.");
-          const previous = games.getDebugRunningGame();
-          const pid = 1000 + Math.floor(Math.random() * 30000);
-          const game = { id: applicationId, name: quest.config.application?.name || name, exeName: "quest.exe", exePath: `c:/orbdesk/${applicationId}/quest.exe`, cmdLine: "", pid, pidPath: [pid], hidden: false, isLauncher: false, start: Date.now(), lastFocused: Math.floor(Date.now() / 1000) };
-          dispatcher.dispatch({ type: "RUNNING_GAME_SET_DEBUG_GAME", game });
-          cleanups.push(() => {
-            if (games.getDebugRunningGame() === game) dispatcher.dispatch({ type: "RUNNING_GAME_SET_DEBUG_GAME", game: previous ?? null });
-          });
-        }
-        if (type === "STREAM_ON_DESKTOP") {
-          if (!streaming) throw new Error("Модуль трансляций недоступен.");
-          const original = streaming.getStreamerActiveStreamMetadata;
-          const replacement = () => ({ id: applicationId, pid: 1000, sourceName: null });
-          streaming.getStreamerActiveStreamMetadata = replacement;
-          cleanups.push(() => { if (streaming.getStreamerActiveStreamMetadata === replacement) streaming.getStreamerActiveStreamMetadata = original; });
-          const listener = event => {
-            if (event.questId && event.questId !== quest.id) return;
-            report(event.userStatus?.progress?.[type]?.value ?? event.userStatus?.streamProgressSeconds);
-          };
-          dispatcher.subscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", listener);
-          cleanups.push(() => dispatcher.unsubscribe("QUESTS_SEND_HEARTBEAT_SUCCESS", listener));
-          log("Для квеста с трансляцией включи показ экрана в голосовом канале.", "warn");
-        }
-        if (type === "PLAY_ACTIVITY") {
-          const channelId = channels?.getSortedPrivateChannels?.()?.[0]?.id ?? Object.values(guildChannels?.getAllGuilds?.() || {}).find(guild => guild?.VOCAL?.length)?.VOCAL?.[0]?.channel?.id;
-          if (!channelId) throw new Error("Для активности не найден канал.");
-          streamKey = `call:${channelId}:1`;
-        }
-        report(progress);
-        while (active && !skipRequested && progress < target) {
-          if (Date.now() > deadline || Date.now() - lastChange > 180000) throw new Error("Три минуты без подтверждённого прогресса. Квест отложен.");
-          if (type.startsWith("WATCH_VIDEO")) {
-            const next = Math.min(target, progress + 7);
-            await sleep((next - progress) * 1000);
-            if (!active || skipRequested) break;
-            const response = await request("post", `/quests/${quest.id}/video-progress`, { timestamp: next });
-            if (response.completed_at) report(target);
-            else report(next);
-          } else if (type === "STREAM_ON_DESKTOP") {
-            await sleep(2000);
-          } else {
-            await sleep(20000);
-            if (!active || skipRequested) break;
-            const body = streamKey ? { stream_key: streamKey, terminal: false } : { application_id: applicationId, terminal: false };
-            const response = await request("post", `/quests/${quest.id}/heartbeat`, body);
-            report(response.progress?.[type]?.value);
-            if (response.completed_at) report(target);
+
+      activeTasks.set(questId, { id: questId, name, type, progress: Math.round(Math.min(progress / target, 1) * 100), seconds: Math.max(0, Math.round(target - progress)), target, detail: "Запуск..." });
+      emitActiveView();
+      log(`Начинаю: ${name} (${type})`);
+
+      const isDesktop = /^PLAY_ON_DESKTOP/.test(type);
+      const isStream = type === "STREAM_ON_DESKTOP";
+      const slotName = isDesktop ? "desktop" : isStream ? "stream" : null;
+
+      const runTask = async () => {
+        try {
+          let streamKey;
+          if (isDesktop) {
+            if (!games || typeof games.getDebugRunningGame !== "function") throw new Error("Обработчик игры недоступен в этой версии клиента.");
+            const previous = games.getDebugRunningGame?.();
+            const debug = { ...previous, exeName: `OrbDesk-${questId}.exe`, cmdLine: `C:\\OrbDesk\\OrbDesk-${questId}.exe`, name: name, applicationId, pid: (previous?.pid ?? 0) + Math.floor(Math.random() * 9000 + 1000), pidPath: [Number(applicationId || 0), 0], start: Date.now() - 10000, isLauncher: false, executables: [{ is_launcher: false, name: `OrbDesk-${questId}.exe`, os: "win32" }] };
+            dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [debug], games: [debug] });
+            cleanups.push(() => {
+              try { dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [debug], added: [], games: [] }); } catch { /* ignore */ }
+              try { if (previous) dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [previous], games: [previous] }); } catch { /* ignore */ }
+            });
+          } else if (isStream) {
+            if (!streaming || typeof streaming.getStreamerActiveStreamMetadata !== "function") throw new Error("Обработчик трансляции недоступен в этой версии клиента.");
+            const previous = streaming.getStreamerActiveStreamMetadata?.();
+            const user = identifiedApi.getCurrentUser?.() || { id: "0" };
+            const voice = channels?.getSortedPrivateChannels?.()?.find(channel => channel?.type === 1) || guildChannels?.getPrivateChannelIds?.().map(id => channels?.getChannel?.(id)).find(channel => channel?.type === 1) || { id: "0", guild_id: null };
+            streamKey = `call:${voice.id}:${user.id}`;
+            const stream = { id: streamKey, pid: Math.floor(Math.random() * 9000 + 1000), sourceName: name, streamType: "guild", guildId: voice.guild_id, channelId: voice.id, ownerId: user.id };
+            cleanups.push(() => {
+              try { streaming.getStreamerActiveStreamMetadata = () => previous; } catch { /* ignore */ }
+            });
+            streaming.getStreamerActiveStreamMetadata = () => stream;
+          } else if (type === "PLAY_ACTIVITY") {
+            const channel = channels?.getSortedPrivateChannels?.()?.[0]?.id;
+            if (!channel) throw new Error("Не удалось определить канал для активности.");
+            streamKey = `call:${channel}:1`;
           }
+
+          report(progress);
+
+          while (active && !isTaskSkipped(questId) && progress < target) {
+            if (Date.now() >= deadline || Date.now() - lastChange > 300000) throw new Error("Прогресс не обновляется. Discord не принимает выполнение.");
+            if (type.startsWith("WATCH_VIDEO")) {
+              const next = Math.min(target, progress + 7);
+              const response = await request("post", `/quests/${questId}/video-progress`, { timestamp: next });
+              if (response.completed_at) report(target);
+              else report(next);
+            } else if (isStream) {
+              await sleep(2000);
+            } else {
+              await sleep(20000);
+              if (!active || isTaskSkipped(questId)) break;
+              const body = streamKey ? { stream_key: streamKey, terminal: false } : { application_id: applicationId, terminal: false };
+              const response = await request("post", `/quests/${questId}/heartbeat`, body);
+              report(response.progress?.[type]?.value);
+              if (response.completed_at) report(target);
+            }
+          }
+          if (!active || isTaskSkipped(questId)) return false;
+          if (streamKey) await request("post", `/quests/${questId}/heartbeat`, { stream_key: streamKey, terminal: true });
+          return progress >= target;
+        } finally {
+          release();
         }
-        if (!active || skipRequested) return false;
-        if (streamKey) await request("post", `/quests/${quest.id}/heartbeat`, { stream_key: streamKey, terminal: true });
-        return progress >= target;
+      };
+
+      try {
+        if (slotName) return await withSlot(slotName, runTask);
+        return await runTask();
       } finally {
-        release();
-        if (releaseCurrent === release) releaseCurrent = () => {};
+        activeTasks.delete(questId);
+        taskAbort.delete(questId);
+        emitActiveView();
       }
     }
-
     const completed = new Set();
     const retry = new Map();
     const unavailable = window.__orbDeskUnavailable || (window.__orbDeskUnavailable = new Set());
@@ -300,8 +379,74 @@
     emit({ view: { phase: "running", done: 0, error: null, detail: null } });
     log("Подключено. Ищу доступные квесты.", "success");
     let noQuestsLogged = false;
+
+    // Concurrency: how many quests to run in parallel (excluding slot-serialized ones which queue internally).
+    // Videos/activities run truly parallel; desktop/stream quests queue on resource slots but are launched concurrently.
+    const maxConcurrent = () => Math.max(1, Math.min(10, Number(window.__orbDeskConcurrency) || 3));
+    const running = new Set(); // questIds currently being processed
+
+    async function processQuest(quest) {
+      const questId = quest.id;
+      if (running.has(questId)) return;
+      running.add(questId);
+      try {
+        // Refresh quest data
+        let q = quests.getQuest(questId) || quest;
+        if (q.userStatus?.claimedAt || completed.has(questId)) return;
+        if (!q.userStatus?.enrolledAt && noNewQuests) return;
+
+        if (!q.userStatus?.enrolledAt) {
+          log(`Принимаю ${nameOf(q)}`);
+          await request("post", `/quests/${questId}/enroll`, { location: 11 });
+          await sleep(1500);
+          if (!active) return;
+          q = quests.getQuest(questId) || q;
+        }
+
+        let ready = Boolean(q.userStatus?.completedAt);
+        if (!ready) {
+          const task = taskOf(q);
+          if (!task) return;
+          ready = await work(q, task);
+        }
+        if (!active) return;
+        if (!ready) { retry.set(questId, Date.now() + 300000); return; }
+
+        const response = await request("post", `/quests/${questId}/claim-reward`, { location: 11, platform: 4 });
+        if (!active) return;
+        if (response.errors?.length || response.captcha_key || response.type === "captcha_required") {
+          throw new Error("Discord требует ручного получения награды или CAPTCHA.");
+        }
+        completed.add(questId);
+        claimed++;
+        log(`Награда получена — ${nameOf(q)}`, "success");
+        emitActiveView({ done: claimed });
+      } catch (error) {
+        if (active) {
+          const text = errorText(error);
+          const name = nameOf(quests.getQuest(questId) || quest);
+          if (text.includes("260008")) {
+            if (!unavailable.has(questId)) {
+              unavailable.add(questId);
+              log(`${name} — квест недоступен в Discord`, "warn");
+            }
+            retry.set(questId, Date.now() + 3600000);
+          } else {
+            log(`${name} — ${text.slice(0, 300)}`, "warn");
+            retry.set(questId, Date.now() + 300000);
+          }
+        }
+      } finally {
+        running.delete(questId);
+        taskAbort.delete(questId);
+        activeTasks.delete(questId);
+        emitActiveView();
+      }
+    }
+
     while (active) {
       await checkNewQuests();
+      skipAllRequested = false;
       const list = [...quests.quests.values()].filter(quest => !unavailable.has(quest.id) && new Date(quest.config.expiresAt).getTime() > Date.now());
       const supported = list.filter(taskOf);
       if (!supported.length && !noQuestsLogged) {
@@ -310,48 +455,52 @@
       } else if (supported.length) {
         noQuestsLogged = false;
       }
-      emit({ view: { total: supported.length, done: claimed, quests: supported.slice(0, 100).map(quest => ({ id: quest.id, name: nameOf(quest), type: taskOf(quest).type, state: quest.userStatus?.claimedAt || completed.has(quest.id) ? "Получено" : quest.userStatus?.completedAt ? "Готово" : "Ожидает" })) } });
-      for (let quest of supported) {
-        if (!active) break;
-        if (quest.userStatus?.claimedAt || completed.has(quest.id) || (retry.get(quest.id) || 0) > Date.now()) continue;
-        if (!quest.userStatus?.enrolledAt && noNewQuests) continue;
-        try {
-          if (!quest.userStatus?.enrolledAt) {
-            log(`Принимаю ${nameOf(quest)}`);
-            await request("post", `/quests/${quest.id}/enroll`, { location: 11 });
-            await sleep(2000);
-            if (!active) break;
-            quest = quests.getQuest(quest.id) || quest;
-          }
-          let ready = Boolean(quest.userStatus?.completedAt);
-          if (!ready) ready = await work(quest, taskOf(quest));
-          if (!active) break;
-          if (!ready) { retry.set(quest.id, Date.now() + 300000); continue; }
-          const response = await request("post", `/quests/${quest.id}/claim-reward`, { location: 11, platform: 4 });
-          if (!active) break;
-          if (response.errors?.length || response.captcha_key || response.type === "captcha_required") throw new Error("Discord требует ручного получения награды или CAPTCHA.");
-          completed.add(quest.id);
-          claimed++;
-          log(`Награда получена — ${nameOf(quest)}`, "success");
-          emit({ view: { done: claimed, progress: 100 } });
-        } catch (error) {
-          if (active) {
-            const text = errorText(error);
-            if (text.includes("260008")) {
-              if (!unavailable.has(quest.id)) {
-                unavailable.add(quest.id);
-                log(`${nameOf(quest)} — квест недоступен в Discord`, "warn");
-              }
-              retry.set(quest.id, Date.now() + 3600000);
-            } else {
-              log(`${nameOf(quest)} — ${text.slice(0, 300)}`, "warn");
-              retry.set(quest.id, Date.now() + 300000);
-            }
-          }
+
+      const questStates = supported.slice(0, 100).map(quest => ({
+        id: quest.id,
+        name: nameOf(quest),
+        type: taskOf(quest).type,
+        state: quest.userStatus?.claimedAt || completed.has(quest.id) ? "Получено"
+          : running.has(quest.id) ? "Выполняется"
+          : quest.userStatus?.completedAt ? "Готово"
+          : "Ожидает"
+      }));
+      emit({ view: { total: supported.length, done: claimed, quests: questStates } });
+      emitActiveView();
+
+      // Pick quests that are ready to process
+      const eligible = supported.filter(q =>
+        !running.has(q.id) &&
+        !q.userStatus?.claimedAt &&
+        !completed.has(q.id) &&
+        (retry.get(q.id) || 0) <= Date.now() &&
+        (q.userStatus?.enrolledAt || !noNewQuests)
+      );
+
+      // Launch up to maxConcurrent tasks, respecting running count
+      const slotsAvailable = Math.max(0, maxConcurrent() - running.size);
+      const toLaunch = eligible.slice(0, slotsAvailable);
+
+      if (toLaunch.length > 0) {
+        // Launch concurrently; don't await all - let them run in background
+        for (const q of toLaunch) {
+          processQuest(q); // fire-and-forget; processQuest manages running set
         }
       }
-      if (active) emit({ view: { current: null, progress: 0 } });
-      await sleep(20000);
+
+      // Wait a bit before next scheduling tick. If tasks are running, check more frequently.
+      if (running.size > 0) {
+        await sleep(3000);
+      } else if (eligible.length === 0) {
+        // Nothing to do now - wait for retry timers or new quests
+        const nextRetry = eligible.length === 0
+          ? Math.min(...supported.map(q => retry.get(q.id) || Infinity).filter(t => t > Date.now()), Date.now() + 20000)
+          : Date.now() + 20000;
+        const waitMs = Math.max(3000, Math.min(20000, (isFinite(nextRetry) ? nextRetry : Date.now() + 20000) - Date.now()));
+        await sleep(waitMs);
+      } else {
+        await sleep(2000);
+      }
     }
   } catch (error) {
     if (!active) return;
@@ -360,6 +509,6 @@
     status.phase = "error";
     status.error = String(error.message || error);
     log(status.error, "error");
-    emit({ view: { phase: "error", current: null, error: status.error } });
+    emit({ view: { phase: "error", current: null, error: status.error, activeTasks: [] } });
   }
 })();

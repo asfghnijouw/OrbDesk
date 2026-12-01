@@ -7,6 +7,7 @@ const OrbI18n = (() => {
     "Квесты Discord": "Discord Quests", "Всё для текущего сеанса — в одном окне.": "Your entire session, in one window.",
     "Готов к подключению": "Ready to connect", "Подключение": "Connecting", "Работает": "Running", "Требуется внимание": "Needs attention",
     "Разделы": "Sections", "Обзор": "Overview", "Журнал": "Journal", "Текущий квест": "Current quest",
+    "Активные задания": "Active tasks", "Нет активных заданий": "No active tasks", "активно": "active", "Параллельно": "In parallel",
     "Готов к запуску": "Ready to start", "Нажми «Начать». При необходимости Discord перезапустится для подключения.": "Click Start. Discord will restart if needed to enable the connection.",
     "Начать": "Start", "Остановить": "Stop", "Пропустить": "Skip", "выполнено": "complete", "подключение": "connecting",
     "Прогресс квеста": "Quest progress", "Квестов найдено": "Quests found", "Наград получено": "Rewards claimed", "Время сеанса": "Session time",

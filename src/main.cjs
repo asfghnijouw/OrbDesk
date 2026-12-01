@@ -13,7 +13,7 @@ let generation = 0;
 let stopping;
 let starting;
 const messages = [];
-const view = { phase: "idle", error: null, current: null, done: 0, total: 0, progress: 0 };
+const view = { phase: "idle", error: null, current: null, done: 0, total: 0, progress: 0, activeTasks: [], concurrency: 3 };
 
 function update(change) {
   Object.assign(view, change);
@@ -274,7 +274,14 @@ handle("desk:start", () => {
   if (!starting) starting = start().finally(() => { starting = null; });
 });
 handle("desk:stop", () => stop());
-handle("desk:skip", () => connection?.evaluate("window.__orbDeskEngine?.skip()"));
+handle("desk:setConcurrency", async (event, n) => {
+  const v = Math.max(1, Math.min(10, Number(n) || 3));
+  view.concurrency = v;
+  if (connection) try { await connection.evaluate("window.__orbDeskConcurrency=" + v + "; window.__orbDeskEngine?.setConcurrency?.(" + v + ")"); } catch {}
+  update({ concurrency: v });
+  return v;
+});
+handle("desk:skip", async (event, questId) => { if (questId) await connection.evaluate("window.__orbDeskEngine?.skip(" + JSON.stringify(String(questId)) + ")"); else await connection.evaluate("window.__orbDeskEngine?.skip()"); });
 handle("desk:copy", text => clipboard.writeText(String(text).slice(0, 1000000)));
 handle("desk:minimize", () => window?.minimize());
 handle("desk:close", () => window?.close());
