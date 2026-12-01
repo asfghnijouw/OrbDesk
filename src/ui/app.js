@@ -33,37 +33,30 @@ function render(view) {
   const showView = Object.assign({}, view);
   if (failed) {
     element("current").textContent = t("Не удалось запустить");
-    element("detail").textContent = t("Подключение остановлено");
     element("hint").textContent = t(view.error || "Смотри журнал для подробностей.");
   } else if (connecting) {
     element("current").textContent = t("Ожидаю Discord");
-    element("detail").textContent = t("Проверяю подключение");
     element("hint").textContent = t(view.detail || "Discord запускается. Если требуется вход, сделай это в окне Discord.");
   } else if (multi) {
     element("current").textContent = t("Активные задания");
-    element("detail").textContent = `${activeTasks.length} ${t("активно")}`;
     showView.progress = Math.round(activeTasks.reduce((s, x) => s + (x.progress || 0), 0) / activeTasks.length);
     const names = activeTasks.map(x => x.name).slice(0, 3).join(", ");
-    element("hint").textContent = names + (activeTasks.length > 3 ? "…" : "");
+    element("hint").textContent = `${activeTasks.length} ${t("активно")}: ` + names + (activeTasks.length > 3 ? "…" : "");
   } else if (primary) {
     element("current").textContent = t(primary.name || view.current || "Готов к запуску");
-    element("detail").textContent = t(primary.detail || "Выполняется автоматически");
-    element("hint").textContent = t("OrbDesk сам завершит этот квест и перейдёт к следующему.");
+    element("hint").textContent = t(primary.detail || "Выполняется автоматически");
     showView.progress = primary.progress;
   } else if (view.current) {
     element("current").textContent = t(view.current);
-    element("detail").textContent = t("Выполняется автоматически");
-    element("hint").textContent = t("OrbDesk сам завершит этот квест и перейдёт к следующему.");
+    element("hint").textContent = t("Выполняется автоматически");
   } else {
     element("current").textContent = t("Готов к запуску");
-    element("detail").textContent = t("Текущий прогресс");
     element("hint").textContent = t("Нажми «Начать». При необходимости Discord запустится автоматически и потребуется вход в аккаунт.");
   }
 
   const progress = failed ? 0 : Math.max(0, Math.min(100, Math.round(showView.progress || 0)));
   element("percent").textContent = t(`${progress}%`);
-  element("bar").style.width = `${progress}%`;
-  element("bar").setAttribute("aria-valuenow", String(progress));
+  element("progress-ring").style.setProperty("--progress", `${progress}%`);
   element("progress").value = progress;
   element("progress").setAttribute("aria-valuetext", `${progress}%`);
   element("total").textContent = t(busy || view.phase === "error" ? view.total ?? 0 : "—");
@@ -124,6 +117,14 @@ function render(view) {
   }
 }
 
+function logRow(item) {
+  const row = document.createElement("div");
+  row.className = `log-line ${["warn", "error", "success"].includes(item.level) ? item.level : "info"}`;
+  const time = document.createElement("time");
+  time.textContent = t(new Date(item.time).toLocaleTimeString(OrbI18n.language, { hour12: false }));
+  const message = document.createElement("span"); message.textContent = t(item.message);
+  row.append(time, message); return row;
+}
 function renderLogs() {
   const list = element("logs"); list.replaceChildren();
   for (const item of logs) if (filter === "all" || ["warn", "error"].includes(item.level)) list.append(logRow(item));
