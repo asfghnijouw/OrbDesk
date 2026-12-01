@@ -10,14 +10,18 @@ if (!fs.existsSync(path.join(electron, "electron.exe"))) {
   throw new Error("Electron runtime missing. Run node node_modules/electron/install.js first.");
 }
 fs.mkdirSync(path.dirname(output), { recursive: true });
-fs.cpSync(electron, output, { recursive: true });
-fs.renameSync(path.join(output, "electron.exe"), path.join(output, "OrbDesk.exe"));
+fs.cpSync(electron, output, { recursive: true, force: true });
+const exeSrc = path.join(output, "electron.exe");
+const exeDst = path.join(output, "OrbDesk.exe");
+if (fs.existsSync(exeDst)) fs.rmSync(exeDst, { force: true });
+if (fs.existsSync(exeSrc)) fs.renameSync(exeSrc, exeDst);
 const application = path.join(output, "resources", "app");
 fs.mkdirSync(application, { recursive: true });
 for (const file of ["src"]) {
   fs.cpSync(path.join(root, file), path.join(application, file), { recursive: true });
 }
 const metadata = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+metadata.main = "src/main.cjs";
 delete metadata.devDependencies;
 delete metadata.scripts;
 fs.writeFileSync(path.join(application, "package.json"), JSON.stringify(metadata, null, 2));
