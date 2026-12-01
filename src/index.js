@@ -387,7 +387,7 @@ function startHttpServer() {
 }
 
 // ── Entry point ──
-(async () => {
+async function main() {
   logger.info("OrbDesk Node.js server starting...");
   if (!config.telegramBotToken || !config.telegramChatId) {
     logger.warn("Telegram config missing. Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.");
@@ -405,4 +405,22 @@ function startHttpServer() {
     logger.error(`Fatal start error: ${err?.stack || err}`);
     process.exit(1);
   });
-})();
+
+  return server;
+}
+
+module.exports = {
+  main,
+  startSession,
+  stopSession,
+  skipQuest,
+  setConcurrency,
+  startHttpServer,
+  handleEngineEvent,
+  getView: () => ({ ...view }),
+  getMessages: () => messages.slice(),
+};
+
+if (require.main === module) {
+  main();
+}

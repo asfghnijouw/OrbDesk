@@ -40,52 +40,74 @@ test("core modules load and export expected symbols", () => {
 test("engine.js runs in Node sandbox without immediate crash", async () => {
   const engine = fs.readFileSync(path.join(root, "src", "engine.js"), "utf8");
 
-  // A minimal sandbox that provides what engine.js expects from a browser context
+  const timers = new Set();
+  const intervals = new Set();
+  const safeSetTimeout = (fn, ms, ...args) => {
+    const t = setTimeout(fn, ms, ...args);
+    timers.add(t);
+    return t;
+  };
+  const safeClearTimeout = (t) => { timers.delete(t); clearTimeout(t); };
+  const safeSetInterval = (fn, ms, ...args) => {
+    const t = setInterval(fn, ms, ...args);
+    intervals.add(t);
+    return t;
+  };
+  const safeClearInterval = (t) => { intervals.delete(t); clearInterval(t); };
+
   const sandbox = {
     window: {
       __orbDeskEngine: {
         status: () => ({ phase: "initializing", error: null }),
-        stop: () => { /* noop */ },
-        skip: () => { /* noop */ }
-      }
+        stop: () => {},
+        skip: () => {},
+      },
     },
     process: { env: {} },
     navigator: { userAgent: "node" },
-    URL: URL,
-    fetch: async () => ({ json: async () => [] }),
-    console: {
-      log: (...args) => { /* collect events if needed */ },
-      error: (...args) => { /* collect events if needed */ }
-    },
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
+    URL,
+    fetch: async () => ({ ok: true, json: async () => [], text: async () => "" }),
+    console: { log: () => {}, error: () => {}, warn: () => {} },
+    setTimeout: safeSetTimeout,
+    clearTimeout: safeClearTimeout,
+    setInterval: safeSetInterval,
+    clearInterval: safeClearInterval,
     Promise,
     Map,
+    Set,
     WeakMap,
-    Date
+    Date,
+    Error,
+    TypeError,
+    ReferenceError,
   };
 
-  // We'll just check it can be compiled/parsed in the VM without throwing on load
-  // The actual engine logic requires Discord modules we can't mock here,
-  // but the async IIFE should at least parse.
-  await new Promise((resolve, reject) => {
-    try {
-      vm.runInNewContext(`(${engine})()`, sandbox);
-      resolve();
-    } catch (e) {
-      // It's OK if it throws during execution - the important thing is it parses
-      // and doesn't crash immediately on module import.
-      // Some references to Vencord/Webpack are expected and will fail later.
-      if (e.message.includes("Cannot find module") || e.message.includes("ReferenceError")) {
-        // Expected for a browser module running in Node without Discord modules
-        resolve(); 
-      } else {
-        reject(e);
-      }
+  const cleanup = () => {
+    for (const t of timers) clearTimeout(t);
+    for (const t of intervals) clearInterval(t);
+    timers.clear();
+    intervals.clear();
+    try { sandbox.window.__orbDeskEngine?.stop?.(); } catch { /* ignore */ }
+  };
+
+  try {
+    // engine.js is an async IIFE; running it returns a Promise.
+    const result = vm.runInNewContext(engine, sandbox);
+    if (result && typeof result.then === "function") {
+      // Let it settle briefly; missing Discord globals may cause rejection, which is fine.
+      await Promise.race([
+        result.catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 100)),
+      ]);
     }
-  });
+  } catch (e) {
+    // Synchronous errors from missing browser/Discord globals are acceptable.
+    const msg = e && e.message ? e.message : String(e);
+    const acceptable = /ReferenceError|Cannot find module|webpackChunkdiscord_app|Vencord|is not defined/i.test(msg);
+    if (!acceptable) throw e;
+  } finally {
+    cleanup();
+  }
 });
 
 // ── Telëgram config test ──

@@ -4,6 +4,7 @@
   let skipAllRequested = false;
   const skipIds = new Set();
   let releaseCurrent = () => {}; // compat
+  let onStopCleanup = () => {};
   let claimed = 0;
   const status = { phase: "initializing", error: null };
   const emit = event => console.log("ORBDESK_EVENT " + JSON.stringify(event));
@@ -44,6 +45,7 @@
       status.phase = "idle";
       for (const c of taskAbort.values()) c.skip = true;
       releaseCurrent();
+      try { onStopCleanup(); } catch { /* ignore */ }
       emit({ view: { phase: "idle", current: null, activeTasks: [] } });
     },
     skip(questId) {
@@ -236,9 +238,9 @@
     const nameOf = quest => quest.config.messages?.questName || quest.config.application?.name || "Квест";
 
     // Resource slots to prevent conflicts between quests that need the same Discord resource.
-    // desktop: only one debug game can be active at a time
     // stream: only one stream spoof at a time
-    const slots = { desktop: Promise.resolve(), stream: Promise.resolve() };
+    // desktop: multiple fake games can run in parallel (tracked in fakeDesktopGames registry)
+    const slots = { stream: Promise.resolve() };
 
     async function withSlot(name, fn) {
       const prev = slots[name] || Promise.resolve();
@@ -248,6 +250,55 @@
       try { return await fn(); }
       finally { release(); }
     }
+
+    // Multi-game desktop support: maintain a registry of fake running games so multiple
+    // PLAY_ON_DESKTOP quests can progress simultaneously (like orbshacker multi-game mode).
+    const fakeDesktopGames = [];
+    let desktopPatched = false;
+    let realGetRunningGames = null;
+    let realGetGameForPID = null;
+
+    function patchDesktopStore() {
+      if (desktopPatched || !games) return;
+      if (typeof games.getRunningGames === "function") {
+        realGetRunningGames = games.getRunningGames;
+        games.getRunningGames = () => {
+          const real = safeCall(realGetRunningGames, games, []) || [];
+          // Merge, preferring our fake entries by pid to avoid duplicates
+          const fakePids = new Set(fakeDesktopGames.map(g => g.pid));
+          return [...real.filter(g => !fakePids.has(g?.pid)), ...fakeDesktopGames];
+        };
+      }
+      if (typeof games.getGameForPID === "function") {
+        realGetGameForPID = games.getGameForPID;
+        games.getGameForPID = (pid) => fakeDesktopGames.find(g => g.pid === pid) || safeCall(realGetGameForPID, games, null, pid);
+      }
+      desktopPatched = true;
+    }
+
+    function unpatchDesktopStore() {
+      if (!desktopPatched || !games) return;
+      if (fakeDesktopGames.length > 0) return; // still active
+      if (realGetRunningGames) games.getRunningGames = realGetRunningGames;
+      if (realGetGameForPID) games.getGameForPID = realGetGameForPID;
+      realGetRunningGames = null;
+      realGetGameForPID = null;
+      desktopPatched = false;
+    }
+
+    function safeCall(fn, ctx, fallback, ...args) {
+      try { return fn.apply(ctx, args); } catch { return fallback; }
+    }
+
+    onStopCleanup = () => {
+      if (dispatcher && fakeDesktopGames.length > 0) {
+        try {
+          dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [...fakeDesktopGames], added: [], games: safeCall(realGetRunningGames, games, []) || [] });
+        } catch { /* ignore */ }
+      }
+      fakeDesktopGames.length = 0;
+      unpatchDesktopStore();
+    };
 
     async function work(quest, task) {
       const { type, target } = task;
@@ -287,19 +338,45 @@
 
       const isDesktop = /^PLAY_ON_DESKTOP/.test(type);
       const isStream = type === "STREAM_ON_DESKTOP";
-      const slotName = isDesktop ? "desktop" : isStream ? "stream" : null;
+      const slotName = isStream ? "stream" : null;
 
       const runTask = async () => {
         try {
           let streamKey;
           if (isDesktop) {
-            if (!games || typeof games.getDebugRunningGame !== "function") throw new Error("Обработчик игры недоступен в этой версии клиента.");
-            const previous = games.getDebugRunningGame?.();
-            const debug = { ...previous, exeName: `OrbDesk-${questId}.exe`, cmdLine: `C:\\OrbDesk\\OrbDesk-${questId}.exe`, name: name, applicationId, pid: (previous?.pid ?? 0) + Math.floor(Math.random() * 9000 + 1000), pidPath: [Number(applicationId || 0), 0], start: Date.now() - 10000, isLauncher: false, executables: [{ is_launcher: false, name: `OrbDesk-${questId}.exe`, os: "win32" }] };
-            dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [debug], games: [debug] });
+            if (!games) throw new Error("Обработчик игры недоступен в этой версии клиента.");
+            patchDesktopStore();
+            const exe = (quest.config.application?.name || "game").replace(/[^A-Za-z0-9]/g, "") || "game";
+            const pid = Math.floor(Math.random() * 30000 + 1000);
+            const debug = {
+              cmdLine: `C:\\Program Files\\${exe}\\${exe}.exe`,
+              exeName: `${exe}.exe`,
+              exePath: `c:/program files/${exe.toLowerCase()}/${exe.toLowerCase()}.exe`,
+              hidden: false,
+              isLauncher: false,
+              id: applicationId,
+              name: quest.config.application?.name || exe,
+              pid,
+              pidPath: [pid],
+              processName: quest.config.application?.name || exe,
+              start: Date.now() - 60000,
+            };
+            // Add to shared registry and dispatch full list so multiple desktop quests can run at once.
+            fakeDesktopGames.push(debug);
+            const allGames = (realGetRunningGames ? safeCall(realGetRunningGames, games, []) : games.getRunningGames?.() || []) || [];
+            const fakePids = new Set(fakeDesktopGames.map(g => g.pid));
+            const merged = [...allGames.filter(g => !fakePids.has(g?.pid)), ...fakeDesktopGames];
+            dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [debug], games: merged });
             cleanups.push(() => {
-              try { dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [debug], added: [], games: [] }); } catch { /* ignore */ }
-              try { if (previous) dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [previous], games: [previous] }); } catch { /* ignore */ }
+              const idx = fakeDesktopGames.findIndex(g => g.pid === debug.pid);
+              if (idx !== -1) fakeDesktopGames.splice(idx, 1);
+              try {
+                const realNow = (realGetRunningGames ? safeCall(realGetRunningGames, games, []) : games.getRunningGames?.() || []) || [];
+                const pidsNow = new Set(fakeDesktopGames.map(g => g.pid));
+                const mergedNow = [...realNow.filter(g => !pidsNow.has(g?.pid)), ...fakeDesktopGames];
+                dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [debug], added: [], games: mergedNow });
+              } catch { /* ignore */ }
+              unpatchDesktopStore();
             });
           } else if (isStream) {
             if (!streaming || typeof streaming.getStreamerActiveStreamMetadata !== "function") throw new Error("Обработчик трансляции недоступен в этой версии клиента.");
@@ -380,8 +457,9 @@
     log("Подключено. Ищу доступные квесты.", "success");
     let noQuestsLogged = false;
 
-    // Concurrency: how many quests to run in parallel (excluding slot-serialized ones which queue internally).
-    // Videos/activities run truly parallel; desktop/stream quests queue on resource slots but are launched concurrently.
+    // Concurrency: how many quests to run in parallel.
+    // Desktop quests can now run concurrently (multiple fake games in the shared registry).
+    // Stream quests are serialized on a resource slot; videos/activities are fully parallel.
     const maxConcurrent = () => Math.max(1, Math.min(10, Number(window.__orbDeskConcurrency) || 3));
     const running = new Set(); // questIds currently being processed
 
@@ -506,6 +584,7 @@
     if (!active) return;
     releaseCurrent();
     active = false;
+    try { onStopCleanup(); } catch { /* ignore */ }
     status.phase = "error";
     status.error = String(error.message || error);
     log(status.error, "error");
