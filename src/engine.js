@@ -4,7 +4,6 @@
   let skipAllRequested = false;
   const skipIds = new Set();
   let releaseCurrent = () => {}; // compat
-  let onStopCleanup = () => {};
   let claimed = 0;
   const status = { phase: "initializing", error: null };
   const emit = event => console.log("ORBDESK_EVENT " + JSON.stringify(event));
@@ -45,7 +44,6 @@
       status.phase = "idle";
       for (const c of taskAbort.values()) c.skip = true;
       releaseCurrent();
-      try { onStopCleanup(); } catch { /* ignore */ }
       emit({ view: { phase: "idle", current: null, activeTasks: [] } });
     },
     skip(questId) {
@@ -236,10 +234,34 @@
       return type ? { type, target: config.tasks[type].target } : null;
     };
     const nameOf = quest => quest.config.messages?.questName || quest.config.application?.name || "Квест";
+    // The quest name is a campaign name ("RE-FACTOR: GILBERTA", "UNBETITELTES
+    // BOXSPIEL") and has nothing to do with the process Discord scans for. The
+    // real game only appears in the quest copy ("Играйте в Arknights: Endfield")
+    // or in gameTitle, so hand every candidate to the resolver and let it match
+    // the catalogue. Fields differ between client versions, hence the sweep.
+    const gameNamesOf = quest => {
+      const config = quest.config || {};
+      const messages = config.messages || {};
+      const names = [];
+      const push = value => {
+        if (typeof value !== "string") return;
+        const text = value.trim();
+        if (text.length < 3 || text.length > 200 || names.includes(text)) return;
+        names.push(text);
+      };
+      push(messages.gameTitle);
+      push(config.application?.name);
+      push(messages.questName);
+      for (const value of Object.values(messages)) push(value);
+      for (const value of Object.values(config.application || {})) push(value);
+      push(config.description);
+      push(config.details);
+      return names;
+    };
 
     // Resource slots to prevent conflicts between quests that need the same Discord resource.
+    // desktop: real fake game processes are spawned by the main process (multiple allowed)
     // stream: only one stream spoof at a time
-    // desktop: multiple fake games can run in parallel (tracked in fakeDesktopGames registry)
     const slots = { stream: Promise.resolve() };
 
     async function withSlot(name, fn) {
@@ -251,61 +273,14 @@
       finally { release(); }
     }
 
-    // Multi-game desktop support: maintain a registry of fake running games so multiple
-    // PLAY_ON_DESKTOP quests can progress simultaneously (like orbshacker multi-game mode).
-    const fakeDesktopGames = [];
-    let desktopPatched = false;
-    let realGetRunningGames = null;
-    let realGetGameForPID = null;
-
-    function patchDesktopStore() {
-      if (desktopPatched || !games) return;
-      if (typeof games.getRunningGames === "function") {
-        realGetRunningGames = games.getRunningGames;
-        games.getRunningGames = () => {
-          const real = safeCall(realGetRunningGames, games, []) || [];
-          // Merge, preferring our fake entries by pid to avoid duplicates
-          const fakePids = new Set(fakeDesktopGames.map(g => g.pid));
-          return [...real.filter(g => !fakePids.has(g?.pid)), ...fakeDesktopGames];
-        };
-      }
-      if (typeof games.getGameForPID === "function") {
-        realGetGameForPID = games.getGameForPID;
-        games.getGameForPID = (pid) => fakeDesktopGames.find(g => g.pid === pid) || safeCall(realGetGameForPID, games, null, pid);
-      }
-      desktopPatched = true;
-    }
-
-    function unpatchDesktopStore() {
-      if (!desktopPatched || !games) return;
-      if (fakeDesktopGames.length > 0) return; // still active
-      if (realGetRunningGames) games.getRunningGames = realGetRunningGames;
-      if (realGetGameForPID) games.getGameForPID = realGetGameForPID;
-      realGetRunningGames = null;
-      realGetGameForPID = null;
-      desktopPatched = false;
-    }
-
-    function safeCall(fn, ctx, fallback, ...args) {
-      try { return fn.apply(ctx, args); } catch { return fallback; }
-    }
-
-    onStopCleanup = () => {
-      if (dispatcher && fakeDesktopGames.length > 0) {
-        try {
-          dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [...fakeDesktopGames], added: [], games: safeCall(realGetRunningGames, games, []) || [] });
-        } catch { /* ignore */ }
-      }
-      fakeDesktopGames.length = 0;
-      unpatchDesktopStore();
-    };
-
     async function work(quest, task) {
       const { type, target } = task;
       const questId = quest.id;
       if (!Number.isFinite(target) || target <= 0) throw new Error("У квеста отсутствует цель.");
       const applicationId = quest.config.application?.id;
       const name = nameOf(quest);
+      const gameName = quest.config.application?.name || name;
+      const gameNames = gameNamesOf(quest);
       let progress = quest.userStatus?.progress?.[type]?.value || 0;
       let lastChange = Date.now();
       const deadline = Date.now() + Math.max(600000, (target - progress + 300) * 1000);
@@ -344,40 +319,10 @@
         try {
           let streamKey;
           if (isDesktop) {
-            if (!games) throw new Error("Обработчик игры недоступен в этой версии клиента.");
-            patchDesktopStore();
-            const exe = (quest.config.application?.name || "game").replace(/[^A-Za-z0-9]/g, "") || "game";
-            const pid = Math.floor(Math.random() * 30000 + 1000);
-            const debug = {
-              cmdLine: `C:\\Program Files\\${exe}\\${exe}.exe`,
-              exeName: `${exe}.exe`,
-              exePath: `c:/program files/${exe.toLowerCase()}/${exe.toLowerCase()}.exe`,
-              hidden: false,
-              isLauncher: false,
-              id: applicationId,
-              name: quest.config.application?.name || exe,
-              pid,
-              pidPath: [pid],
-              processName: quest.config.application?.name || exe,
-              start: Date.now() - 60000,
-            };
-            // Add to shared registry and dispatch full list so multiple desktop quests can run at once.
-            fakeDesktopGames.push(debug);
-            const allGames = (realGetRunningGames ? safeCall(realGetRunningGames, games, []) : games.getRunningGames?.() || []) || [];
-            const fakePids = new Set(fakeDesktopGames.map(g => g.pid));
-            const merged = [...allGames.filter(g => !fakePids.has(g?.pid)), ...fakeDesktopGames];
-            dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [], added: [debug], games: merged });
-            cleanups.push(() => {
-              const idx = fakeDesktopGames.findIndex(g => g.pid === debug.pid);
-              if (idx !== -1) fakeDesktopGames.splice(idx, 1);
-              try {
-                const realNow = (realGetRunningGames ? safeCall(realGetRunningGames, games, []) : games.getRunningGames?.() || []) || [];
-                const pidsNow = new Set(fakeDesktopGames.map(g => g.pid));
-                const mergedNow = [...realNow.filter(g => !pidsNow.has(g?.pid)), ...fakeDesktopGames];
-                dispatcher.dispatch({ type: "RUNNING_GAMES_CHANGE", removed: [debug], added: [], games: mergedNow });
-              } catch { /* ignore */ }
-              unpatchDesktopStore();
-            });
+            // Ask the main process to launch a real fake game process (orbshacker-style).
+            // Discord detects it through its own process scanner, so the client stays untouched.
+            emit({ game: { action: "spawn", applicationId, name: gameName, names: gameNames } });
+            cleanups.push(() => { try { emit({ game: { action: "kill", applicationId, name: gameName } }); } catch { /* ignore */ } });
           } else if (isStream) {
             if (!streaming || typeof streaming.getStreamerActiveStreamMetadata !== "function") throw new Error("Обработчик трансляции недоступен в этой версии клиента.");
             const previous = streaming.getStreamerActiveStreamMetadata?.();
@@ -401,6 +346,8 @@
             if (Date.now() >= deadline || Date.now() - lastChange > 300000) throw new Error("Прогресс не обновляется. Discord не принимает выполнение.");
             if (type.startsWith("WATCH_VIDEO")) {
               const next = Math.min(target, progress + 7);
+              await sleep((next - progress) * 1000);
+              if (!active || isTaskSkipped(questId)) break;
               const response = await request("post", `/quests/${questId}/video-progress`, { timestamp: next });
               if (response.completed_at) report(target);
               else report(next);
@@ -434,6 +381,9 @@
     }
     const completed = new Set();
     const retry = new Map();
+    // Remember the last warning we emitted per quest so a recurring failure is
+    // reported once instead of every retry tick.
+    const lastLogged = new Map();
     const unavailable = window.__orbDeskUnavailable || (window.__orbDeskUnavailable = new Set());
     let noNewQuests = false;
     async function checkNewQuests() {
@@ -460,7 +410,10 @@
     // Concurrency: how many quests to run in parallel.
     // Desktop quests can now run concurrently (multiple fake games in the shared registry).
     // Stream quests are serialized on a resource slot; videos/activities are fully parallel.
-    const maxConcurrent = () => Math.max(1, Math.min(10, Number(window.__orbDeskConcurrency) || 3));
+    const maxConcurrent = () => {
+      const value = Number(window.__orbDeskConcurrency);
+      return Number.isFinite(value) && value > 0 ? value : Infinity;
+    };
     const running = new Set(); // questIds currently being processed
 
     async function processQuest(quest) {
@@ -490,29 +443,47 @@
         if (!active) return;
         if (!ready) { retry.set(questId, Date.now() + 300000); return; }
 
-        const response = await request("post", `/quests/${questId}/claim-reward`, { location: 11, platform: 4 });
+        // Discord only accepts a reward claim for the platform the quest was
+        // configured for (rewardsConfig.platforms). Sending the wrong value
+        // (e.g. PC for a CROSS_PLATFORM quest) is rejected by the API.
+        const rewardPlatform = q.config.rewardsConfig?.platforms?.[0] ?? 0;
+        const claimBody = { location: 11, platform: rewardPlatform };
+        if (q.trafficMetadataSealed) claimBody.traffic_metadata_sealed = q.trafficMetadataSealed;
+        if (q.metadataSealed) claimBody.metadata_sealed = q.metadataSealed;
+        const response = await request("post", `/quests/${questId}/claim-reward`, claimBody);
         if (!active) return;
         if (response.errors?.length || response.captcha_key || response.type === "captcha_required") {
           throw new Error("Discord требует ручного получения награды или CAPTCHA.");
         }
         completed.add(questId);
+        lastLogged.delete(questId);
         claimed++;
         log(`Награда получена — ${nameOf(q)}`, "success");
         emitActiveView({ done: claimed });
       } catch (error) {
         if (active) {
           const text = errorText(error);
-          const name = nameOf(quests.getQuest(questId) || quest);
+          const name = nameOf(q);
           if (text.includes("260008")) {
             if (!unavailable.has(questId)) {
               unavailable.add(questId);
               log(`${name} — квест недоступен в Discord`, "warn");
             }
             retry.set(questId, Date.now() + 3600000);
-          } else {
-            log(`${name} — ${text.slice(0, 300)}`, "warn");
-            retry.set(questId, Date.now() + 300000);
+            return;
           }
+          // A quest that is already completed but whose reward Discord refuses to
+          // hand out should not flood the journal. Report the state once and back
+          // off for a long while instead of retrying every five minutes.
+          const done = Boolean(q.userStatus?.completedAt);
+          const message = done
+            ? `${name} — задание выполнено, но Discord не выдал награду (${text.slice(0, 160)}). Повторю позже.`
+            : `${name} — ${text.slice(0, 300)}`;
+          if (lastLogged.get(questId) !== message) {
+            lastLogged.set(questId, message);
+            log(message, "warn");
+          }
+          retry.set(questId, Date.now() + (done ? 1800000 : 300000));
         }
       } finally {
         running.delete(questId);
@@ -584,7 +555,6 @@
     if (!active) return;
     releaseCurrent();
     active = false;
-    try { onStopCleanup(); } catch { /* ignore */ }
     status.phase = "error";
     status.error = String(error.message || error);
     log(status.error, "error");

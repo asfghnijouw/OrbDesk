@@ -11,6 +11,6 @@
   },
   "scripts": {
     "start": "node src/index.js",
-    "test": "node --test test/clean-run.cjs"
+    "test": "node --test test/clean-run.cjs test/games.cjs"
   }
 }

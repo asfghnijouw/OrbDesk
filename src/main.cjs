@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, clipboard } = require("electron");
+const { app, BrowserWindow, ipcMain, clipboard, net: electronNet } = require("electron");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const net = require("node:net");
@@ -6,6 +6,7 @@ const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const run = promisify(execFile);
 const system = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
+const { GameProcessManager } = require("./games.cjs");
 
 let window;
 let connection;
@@ -26,6 +27,10 @@ function log(message, level = "info") {
   if (window && !window.isDestroyed()) window.webContents.send("desk:log", item);
 }
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+const gameManager = new GameProcessManager({
+  log: (message, level) => log(message, level),
+  fetch: (url, init) => electronNet.fetch(url, init),
+});
 
 async function targets(port) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) return null;
@@ -146,6 +151,7 @@ class DesktopConnection {
         const event = JSON.parse(argument.value.slice(14));
         if (event.message) log(event.message, event.level);
         if (event.view) update(event.view);
+        if (event.game) gameManager.handle(event.game);
       } catch { /* Ignore unrelated console messages. */ }
     }
   }
@@ -161,6 +167,7 @@ async function stop() {
   generation++;
   const previous = connection;
   connection = null;
+  gameManager.killAll();
   if (previous) {
     try { await previous.evaluate("window.__orbDeskEngine?.stop()"); }
     catch (error) { log(error.message, "warn"); }
@@ -222,6 +229,10 @@ async function start() {
   const attempt = generation;
   const cancelled = () => attempt !== generation;
   update({ phase: "connecting", detail: "Подготавливаю подключение к Discord…", error: null, done: 0, total: 0, startedAt: Date.now() });
+  // Prefetch the game catalogue (~13 MB) while Discord connects, so the first
+  // quest does not have to wait for it and a slow network is not mistaken for
+  // "game not in catalogue".
+  gameManager.loadDetectable().catch(() => {});
   try {
     const remembered = path.join(app.getPath("userData"), "port.json");
     let port = 9222;
@@ -298,6 +309,7 @@ else {
   app.on("second-instance", () => { window?.restore(); window?.focus(); });
   app.on("window-all-closed", () => app.quit());
   app.on("before-quit", event => {
+    gameManager.killAll();
     if (!connection || stopping) return;
     event.preventDefault();
     stopping = stop().finally(() => app.quit());

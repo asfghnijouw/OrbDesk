@@ -12,11 +12,13 @@ const { createLogger } = require("./logger");
 const { createTelegram } = require("./telegram");
 const { DesktopConnection } = require("./cdp");
 const { freePort, targets, findExecutable, killDiscord, launchDiscord } = require("./discord");
+const { GameProcessManager } = require("./games.cjs");
 
 const config = load();
 ensureDataDir(config);
 const logger = createLogger(config);
 const telegram = createTelegram(config, logger);
+const gameManager = new GameProcessManager({ log: (message, level) => pushMessage(message, level) });
 
 let connection = null;
 let generation = 0;
@@ -135,6 +137,7 @@ async function injectEngine(client) {
         try {
           const event = JSON.parse(arg.value.slice(14));
           handleEngineEvent(event);
+          if (event.game) gameManager.handle(event.game);
         } catch { /* ignore malformed */ }
       }
     }
@@ -223,6 +226,7 @@ async function startSession() {
   try {
     updateView({ phase: "connecting", detail: "Ищу запущенный Discord…" });
     pushMessage("Запуск OrbDesk...", "info");
+    gameManager.loadDetectable().catch(() => {});
 
     let port = loadPort(config);
     let target = await targets(port);
@@ -301,6 +305,7 @@ async function stopSession(reason = "stopped") {
     connection.close();
   }
   connection = null;
+  gameManager.killAll();
   updateView({ phase: "idle", error: null, current: null, done: 0 });
   pushMessage(`Остановлено${reason ? `: ${reason}` : ""}.`, "info");
   await sendStopped(reason);
